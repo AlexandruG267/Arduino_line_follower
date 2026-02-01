@@ -1,167 +1,194 @@
-// --- CONFIGURATION PARAMETERS ---
-// Change this to 'true' if following a White line on Black background.
-// Change to 'false' if following a Black line on White background.
+// CONFIGURATION PARAMETERS 
+// 'true' for White Line (on Black).
+// 'false' for Black Line (on White).
 bool FOLLOW_WHITE_LINE = true;
 
-// Set the speed of the robot (0 - 255).
-// 150 is a safe starting speed; increase it as you get more confident.
-int MOTOR_SPEED = 150;
+// Set the speed of the robot (0 - 255). This is the BASE speed for cornering.
+int MOTOR_SPEED = 165;
 
-// --- LIBRARIES & OBJECTS ---
+// CONTROL VARIABLES 
+// Timer to track when the last turn happened: to trigger the sprint mode.
+unsigned long last_time;
+// memory: to keep track of what turn was last
+unsigned long last_turn_time = 0; 
+
+int lcnt = 0;
+int rcnt = 0;
+int turn_difference = 5; 
+
+// LIBRARIES 
 #include <Arduino.h>
 #include <MeMCore.h>
 #include <Wire.h>
-#include <SoftwareSerial.h> // [cite: 34-38]
+#include <SoftwareSerial.h>
 
-// Declaring the motor fields based on your provided wiring
-MeDCMotor rightMotor(9); // Right Motor in Slot 9
-MeDCMotor leftMotor(10); // Left Motor in Slot 10
+MeLEDMatrix ledMx(1);
+MeDCMotor rightMotor(9);
+MeDCMotor leftMotor(10);
+MeLineFollower lineFinder(2);
 
-// Declaring the Line Follower Sensor
-// IMPORTANT: Check which port your sensor is plugged into (Ports 1, 2, 3, or 4).
-// I have set it to Port 2 by default. Change the number below if yours is different.
-MeLineFollower lineFinder(2); // [cite: 112]
+// memory variable to store the last direction: -1 (Left) or 1 (Right)
+int lastLineDirection = 0; 
+int weight_decay = 0;   // 0 = Sharp Turn, 1 = Smoother/Faster Turn
+
+// FUNCTION PROTOTYPES
+void setMotors(int leftSpeed, int rightSpeed);
+void recoverLine();
+void moveWhiteLineLogic(int state);
+void moveBlackLineLogic(int state);
+void check_difference();
 
 void setup() {
-  // Initialize Serial Monitor for debugging sensor values
+  last_time = millis();
   Serial.begin(9600);
-
-  // SAFETY: Wait for the on-board button to be pressed before starting.
-  // The button is on Analog Pin A7. Values < 10 mean it is pressed.
-  while (analogRead(A7) > 10) {
-    // Do nothing, just wait.
-  }
-
-  // Brief delay to get your hand out of the way
-  // delay(1000);
+  ledMx.setBrightness(6);
+  ledMx.setColorIndex(1);
+  ledMx.showNum(0);
+  // Safety: Wait for button press
+  while (analogRead(A7) > 10) { }
+  delay(1000);
 }
 
 void loop() {
-  // Read the sensor value (returns 0, 1, 2, or 3)
-  int sensorState = lineFinder.readSensors(); //
+  int sensorState = lineFinder.readSensors();
+  check_difference(); // Decide speed based on time/counts
 
-  // Send sensor value to computer (Tools -> Serial Monitor) for debugging
-  Serial.print("Sensor State: ");
-  Serial.println(sensorState);
-
-  // LOGIC CONTROLLER
   if (FOLLOW_WHITE_LINE) {
-    // Mode: White Line on Black Background
     moveWhiteLineLogic(sensorState);
   } else {
-    // Mode: Black Line on White Background
-    // moveBlackLineLogic(sensorState);
+    moveBlackLineLogic(sensorState);
   }
 }
 
-// --- MOVEMENT FUNCTIONS ---
+// Logic for WHITE LINE (White Line on Black) 
+// 3: Centered (Both White) | 2: Line Right | 1: Line Left | 0: Lost (Both Black)
 
-// Logic for Black Line (Standard)
-// SENSOR VALUES:
-// 0: Both Black (On Line)
-// 1: Left Black, Right White (Drifting Right)
-// 2: Left White, Right Black (Drifting Left)
-// 3: Both White (Lost Line)
-// void moveBlackLineLogic(int state) {
-//   switch (state) {
-//     case 0: // On the line (Both Black) -> Go Forward
-//       moveForward();
-//       break;
-//     case 1: // Left is on line, Right is off -> Turn Left
-//       turnLeft();
-//       break;
-//     case 2: // Right is on line, Left is off -> Turn Right
-//       turnRight();
-//       break;
-//     case 3: // Both White (Line lost) -> Stop or Go Forward
-//       // Usually, if you lose the line, stop to avoid errors.
-//       stopMoving();
-//       break;
-//   }
-// }
-
-// Logic for White Line (Inverted)
-// SENSOR VALUES:
-// 0: Both Black (Lost Line)
-// 1: Left Black, Right White (Drifting Left)
-// 2: Left White, Right Black (Drifting Right)
-// 3: Both White (On Line)
-int lastLineDirection = 0;
 void moveWhiteLineLogic(int state) {
-  // [cite_start]// SENSOR VALUES for White Line on Black Background[cite: 115]:
-  // 3: Both White (Centered)
-  // 2: Left White (Line is Left)
-  // 1: Right White (Line is Right)
-  // 0: Both Black (Lost Line)
+  // using float for calculation to prevent innerSpeed from being capped to ~0.
+  // weight_decay is used to managing sharp or gentle turns.
+  float innerFactor = 0.40 + (0.35 * weight_decay); // 40% (sharp) up to 75% (smooth)
+  float outerFactor = 1.30 - (0.20 * weight_decay); // 130% (sharp) down to 110% (smooth)
 
-  int innerSpeed = MOTOR_SPEED * 0.15;
-  int outerSpeed = MOTOR_SPEED * 1.75; 
+  int innerSpeed = (int)(MOTOR_SPEED * innerFactor);
+  int outerSpeed = (int)(MOTOR_SPEED * outerFactor);
 
   switch (state) {
-    case 3: // CENTERED (Both White)
+    case 3: // CENTERED
       setMotors(MOTOR_SPEED, MOTOR_SPEED);
       break;
 
-    case 1: // LINE IS LEFT (Left White, Right Black)
+    case 1: // LINE LEFT (Turn state)
       setMotors(innerSpeed, outerSpeed);
-      lastLineDirection = -1; // Remember: The line was on the Left
+      lastLineDirection = -1; // remember Left turn
+      lcnt++;
+      last_turn_time = millis(); // for Spring logic
       break;
 
-    case 2: // LINE IS RIGHT (Left Black, Right White)
+    case 2: // LINE RIGHT (Turn state)
       setMotors(outerSpeed, innerSpeed);
-      lastLineDirection = 1; // Remember: The line was on the Right
+      lastLineDirection = 1; // remember Right turn
+      rcnt++;
+      last_turn_time = millis(); // for Spring logic
       break;
 
-    case 0: // LINE LOST (Both Black)
-      // Instead of stopping, we consult our memory:
-      if (lastLineDirection == -1) {
-        // We last saw the line on the Left, so we probably overshot a Left turn.
-        // Keep turning Left to find it again.
-        setMotors(innerSpeed, outerSpeed);
-      }
-      else if (lastLineDirection == 1) {
-        // We last saw the line on the Right.
-        // Keep turning Right.
-        setMotors(outerSpeed, innerSpeed);
-      }
-      else {
-        // No memory yet (start of run), or very confused.
-        // Go forward blindly or stop.
-        setMotors(MOTOR_SPEED, MOTOR_SPEED);
-      }
+    case 0: // LOST
+      recoverLine();
       break;
   }
 }
 
-// --- MOTOR HELPERS ---
-// Note: Based on your setup, Right Motor needs negative value to go forward,
-// and Left Motor needs positive value to go forward.
+// Logic for BLACK LINE (Black Line on White) (this one is untested, didn't have the lines, but
+// it should work just as the White Line)
+// 0: Centered (Both Black) | 1: Line Right | 2: Line Left | 3: Lost (Both White)
 
-void moveForward() {
-  leftMotor.run(MOTOR_SPEED);
-  rightMotor.run(-MOTOR_SPEED);
+void moveBlackLineLogic(int state) {
+  // same as White Line for consistency
+  float innerFactor = 0.40 + (0.35 * weight_decay);
+  float outerFactor = 1.30 - (0.20 * weight_decay);
+
+  int innerSpeed = (int)(MOTOR_SPEED * innerFactor);
+  int outerSpeed = (int)(MOTOR_SPEED * outerFactor);
+
+  switch (state) {
+    case 0: // CENTERED
+      setMotors(MOTOR_SPEED, MOTOR_SPEED);
+      break;
+
+    case 2: // LINE LEFT (Turn state)
+      setMotors(innerSpeed, outerSpeed);
+      lastLineDirection = -1; // remember Left turn
+      lcnt++;
+      last_turn_time = millis(); // for Spring logic
+      break;
+
+    case 1: // LINE RIGHT (Turn state)
+      setMotors(outerSpeed, innerSpeed);
+      lastLineDirection = 1; // remember Right turn
+      rcnt++;
+      last_turn_time = millis(); // for Spring logic
+      break;
+
+    case 3: // LOST (Both White)
+      recoverLine();
+      break;
+  }
 }
 
-void turnLeft() {
-  // To turn left: Left motor reverses, Right motor goes forward (Spin Turn)
-  leftMotor.run(-MOTOR_SPEED);
-  rightMotor.run(-MOTOR_SPEED);
+// SHARED RECOVERY LOGIC (Spin Turn) 
+void recoverLine() {
+  // aggressive spin turn speed to quickly find the line
+  const int RECOVERY_SPEED = 190; 
+  
+  if (lastLineDirection == -1) {
+    // last seen Left -> Spin Left
+    setMotors(-RECOVERY_SPEED, RECOVERY_SPEED); 
+  }
+  else if (lastLineDirection == 1) {
+    // last seen Right -> Spin Right
+    setMotors(RECOVERY_SPEED, -RECOVERY_SPEED); 
+  }
+  else {
+    // no memory -> Reverse slowly to search (seldom used)
+    setMotors(-MOTOR_SPEED / 2, -MOTOR_SPEED / 2);
+  }
 }
 
-void turnRight() {
-  // To turn right: Left motor goes forward, Right motor reverses (Spin Turn)
-  // Since right motor normally needs negative to go forward,
-  // we give it positive to reverse.
-  leftMotor.run(MOTOR_SPEED);
-  rightMotor.run(MOTOR_SPEED);
-}
-
-
+// MOTOR CONTROL, general purpose function 
 void setMotors(int leftSpeed, int rightSpeed) {
-  // Constrain speeds to prevent errors
+  // Safety constraint
   leftSpeed = constrain(leftSpeed, -255, 255);
   rightSpeed = constrain(rightSpeed, -255, 255);
   
   leftMotor.run(leftSpeed);
   rightMotor.run(-rightSpeed); 
+}
+
+// Sprint logic
+void check_difference(){
+  unsigned long now_time = millis();
+  
+  // time threshold for "straight line confidence" (e.g., 300ms without a turn)
+  const unsigned long STRAIGHT_TIME_THRESHOLD = 300; 
+
+  // check for straight line confidence based on time since last turn
+  // this works as the "last_time" is reset at every turn, of any kind
+  if (now_time - last_turn_time > STRAIGHT_TIME_THRESHOLD) {
+    // no turn (State 1 or 2) recently : sprint
+    weight_decay = 1;   // Use smoother turn factors, to keep a straight line for as long as possible
+    MOTOR_SPEED = 230;  // speed increase: the SPRINT
+    ledMx.showNum(1);   // visual debug line: shows 1 for active SPRINT mode
+  } else {
+    // turned recently : cornering speed
+    weight_decay = 0;   // sharp turn factors, no weight_decay
+    MOTOR_SPEED = 150;  // base speed to manage turns
+    ledMx.showNum(2);   // visual debug line: shows 2 for inactive SPRINT mode
+  }
+
+  // remnand of older code, still useful for general diagnostics
+  if(now_time - last_time > 1500){
+    last_time = now_time;
+    rcnt = 0;
+    lcnt = 0;
+    ledMx.showNum(4); 
+  }
 }
